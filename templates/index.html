@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LAN Drive Explorer</title>
+<link rel="icon" type="image/png" href="{{ url_for('static', filename='favicon.png') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><img src="{{ url_for('static', filename='logo.png') }}" alt="Coder &amp; AccoTax" class="brand-logo small"><span>LAN Drive Explorer</span></div>
+  <div class="top-actions">
+    <span id="roleBadge" class="role-pill {% if is_admin %}admin{% else %}viewer{% endif %}">{% if is_admin %}Admin{% else %}Download Only{% endif %}</span>
+    <span id="readonlyBadge" class="ro-pill {% if not read_only %}hidden{% endif %}">Read-Only</span>
+    <span class="user-label">{{ username }}</span>
+    <form method="post" action="{{ url_for('logout') }}">
+      <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+      <button class="ghost" type="submit">Sign out</button>
+    </form>
+  </div>
+</header>
+<main class="shell">
+  <section class="welcome">
+    <div><h1>Your network files</h1><p class="muted">Browse drives, stream media, preview files, and transfer over your LAN.</p></div>
+    <div class="server-pill"><span class="dot"></span> Server {{ server_ip }}:{{ server_port }}</div>
+  </section>
+
+  <section class="toolbar">
+    <div class="breadcrumbs" id="breadcrumbs"></div>
+    <div class="toolbar-actions">
+      <input id="search" class="search" placeholder="Filter this folder…" type="search">
+      <select id="sortBy" class="select" title="Sort items">
+        <option value="name">Name</option>
+        <option value="size">Size</option>
+        <option value="modified">Modified</option>
+        <option value="kind">Type</option>
+      </select>
+      <button id="sortDirBtn" class="view-btn" title="Toggle ascending/descending">↑</button>
+      <button id="gridBtn" class="view-btn active" title="Thumbnail grid">▦</button>
+      <button id="listBtn" class="view-btn" title="List view">☷</button>
+      <button id="newFolderBtn" class="secondary">New folder</button>
+      <button id="cameraBtn" class="secondary" title="Take a photo with camera">📸 Camera</button>
+      <button id="uploadPhotosBtn" class="secondary" title="Upload pictures from gallery">📷 Photos</button>
+      <button id="uploadBtn" class="primary">Upload</button>
+      <input id="fileInput" type="file" multiple hidden>
+      <input id="photoInput" type="file" accept="image/*" multiple hidden>
+      <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden>
+    </div>
+  </section>
+
+  <div id="adminRootHint" class="hint-banner hidden">
+    Admin mode active — tap a drive and open a folder to upload photos from your phone camera or gallery.
+  </div>
+
+  <section id="batchBar" class="batch-bar hidden">
+    <span id="selectedCount">0 selected</span>
+    <div class="batch-actions">
+      <button id="selectAllBtn" class="secondary">Select all</button>
+      <button id="clearSelBtn" class="ghost">Clear</button>
+      <button id="batchDownloadBtn" class="primary">Download ZIP</button>
+      <button id="batchDeleteBtn" class="danger">Delete</button>
+    </div>
+  </section>
+
+  <section id="uploadProgress" class="upload-progress hidden">
+    <div class="upload-progress-head">
+      <span id="uploadStatus">Uploading…</span>
+      <button id="cancelUploadBtn" class="ghost small-btn" type="button">Cancel</button>
+    </div>
+    <div class="progress-track"><div id="uploadProgressFill" class="progress-fill"></div></div>
+  </section>
+
+  <div id="message" class="message" role="status"></div>
+  <section id="content" class="grid-view" aria-live="polite"></section>
+  <div id="empty" class="empty hidden">This folder is empty.</div>
+  <footer><span id="itemCount">Loading…</span><span>Developed by Sukanta Hui · Coder &amp; AccoTax</span></footer>
+</main>
+
+<div id="mobileUploadBar" class="mobile-upload-bar hidden" aria-label="Mobile quick upload">
+  <button id="mobileCameraBtn" class="mobile-action primary" type="button">📸 Take Photo</button>
+  <button id="mobilePhotoBtn" class="mobile-action secondary" type="button">📷 Photos</button>
+  <button id="mobileFileBtn" class="mobile-action secondary" type="button">📁 Files</button>
+</div>
+
+<div id="photoUploadModal" class="modal hidden">
+  <div class="modal-backdrop" data-close-photo="1"></div>
+  <div class="photo-sheet">
+    <div class="preview-header">
+      <div class="preview-title-wrap">
+        <span id="photoModalTitle" class="preview-name">Upload Photos</span>
+        <span id="photoModalMeta" class="preview-counter muted"></span>
+      </div>
+      <button class="close" data-close-photo="1" type="button" title="Close">×</button>
+    </div>
+    <div id="photoPreviewGrid" class="photo-queue-grid"></div>
+    <div class="photo-sheet-options">
+      <div class="photo-dest muted">Destination: <strong id="photoDestPath">/</strong></div>
+      <input id="photoSubfolder" class="photo-input" type="text" placeholder="Optional subfolder (e.g. Phone Photos)">
+      <label class="photo-check-row">
+        <input id="photoAutoRename" type="checkbox" checked>
+        <span>Auto-rename if filename already exists</span>
+      </label>
+    </div>
+    <div class="photo-sheet-actions">
+      <button id="photoAddMoreBtn" class="secondary" type="button">+ Add More</button>
+      <button id="photoStartUploadBtn" class="primary" type="button">Upload Photos</button>
+    </div>
+  </div>
+</div>
+
+<div id="dropOverlay" class="drop-overlay hidden">
+  <div class="drop-card">Drop files here to upload to <strong id="dropTargetLabel">/</strong></div>
+</div>
+
+<div id="previewModal" class="modal hidden">
+  <div class="modal-backdrop" data-close="1"></div>
+  <div class="preview-panel">
+    <div class="preview-header">
+      <div class="preview-title-wrap">
+        <span id="previewName" class="preview-name"></span>
+        <span id="previewCounter" class="preview-counter muted"></span>
+      </div>
+      <div class="preview-controls">
+        <button id="previewDownloadBtn" class="secondary small-btn" type="button">Download</button>
+        <button class="close" data-close="1" title="Close (Esc)">×</button>
+      </div>
+    </div>
+    <div class="preview-stage">
+      <button id="previewPrev" class="nav-arrow prev hidden" type="button" title="Previous (←)">‹</button>
+      <img id="previewImage" class="hidden" alt="Image preview">
+      <video id="previewVideo" class="hidden" controls playsinline></video>
+      <audio id="previewAudio" class="hidden" controls></audio>
+      <iframe id="previewPdf" class="hidden" title="PDF preview"></iframe>
+      <pre id="previewText" class="preview-text hidden"></pre>
+      <button id="previewNext" class="nav-arrow next hidden" type="button" title="Next (→)">›</button>
+    </div>
+  </div>
+</div>
+<script>
+window.APP_CONFIG = {
+  csrf: {{ csrf_token()|tojson }},
+  initialDrives: {{ drives|tojson }},
+  readOnly: {{ read_only|tojson }},
+  role: {{ role|tojson }},
+  isAdmin: {{ is_admin|tojson }},
+  canWrite: {{ can_write|tojson }}
+};
+</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body></html>
