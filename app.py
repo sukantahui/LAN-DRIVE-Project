@@ -156,17 +156,23 @@ def load_config(*, required: bool = False) -> Optional[dict]:
                 "config.json is missing. Run setup_config.py or configure login in the GUI first."
             )
         return None
-    data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    data = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
     required_keys = {"username", "password_hash", "secret_key"}
     if not required_keys.issubset(data):
         if required:
             raise RuntimeError("config.json is incomplete. Run setup_config.py again.")
         return None
+    dirty = False
     if not isinstance(data.get("allowed_drives"), list) or not isinstance(data.get("disallowed_drives"), list):
         detected_keys = set(discover_drives().keys())
         allowed, disallowed = _resolve_drive_lists(data, detected_keys)
         data["allowed_drives"] = allowed
         data["disallowed_drives"] = disallowed
+        dirty = True
+    if not isinstance(data.get("auto_start"), bool):
+        data["auto_start"] = True
+        dirty = True
+    if dirty:
         try:
             _write_config(data)
         except OSError:
@@ -253,6 +259,8 @@ def save_credentials(
             updated["disallowed_drives"] = disallowed
         if port is not None:
             updated["port"] = int(port)
+        if not isinstance(updated.get("auto_start"), bool):
+            updated["auto_start"] = True
         _write_config(updated)
         CONFIG = updated
         app.secret_key = secret_key
@@ -291,7 +299,9 @@ def set_read_only(enabled: bool, *, persist: bool = True) -> bool:
 
 def is_auto_start() -> bool:
     with _CONFIG_LOCK:
-        return bool(CONFIG and CONFIG.get("auto_start", False))
+        if CONFIG is None:
+            return True
+        return bool(CONFIG.get("auto_start", True))
 
 
 def set_auto_start(enabled: bool, *, persist: bool = True) -> bool:
