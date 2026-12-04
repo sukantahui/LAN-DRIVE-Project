@@ -4,6 +4,7 @@ import argparse
 import ctypes
 import hashlib
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -71,6 +72,20 @@ MEDIA_MIME_FALLBACKS = {
     ".pdf": "application/pdf",
 }
 MAX_TEXT_PREVIEW_BYTES = 512 * 1024
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB per request; adjust if needed
+TEMP_ZIP_PREFIX = "lan_drive_download_"
+TEMP_ZIP_MIN_FREE_BYTES = 256 * 1024 * 1024
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_WINDOWS_INVALID_CHARS = set('<>:"/\\|?*')
+_RFC1918_NETS = (
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+)
 
 LOGIN_MAX_ATTEMPTS = 5
 LOGIN_WINDOW_SECONDS = 300
@@ -162,17 +177,25 @@ def load_config(*, required: bool = False) -> Optional[dict]:
         if required:
             raise RuntimeError("config.json is incomplete. Run setup_config.py again.")
         return None
-    dirty = False
+    config_dirty = False
+    if not data.get("admin_session_token"):
+        data["admin_session_token"] = secrets.token_urlsafe(24)
+        config_dirty = True
+    if isinstance(data.get("users"), list):
+        for entry in data["users"]:
+            if isinstance(entry, dict) and entry.get("username") and not entry.get("session_token"):
+                entry["session_token"] = secrets.token_urlsafe(24)
+                config_dirty = True
     if not isinstance(data.get("allowed_drives"), list) or not isinstance(data.get("disallowed_drives"), list):
         detected_keys = set(discover_drives().keys())
         allowed, disallowed = _resolve_drive_lists(data, detected_keys)
         data["allowed_drives"] = allowed
         data["disallowed_drives"] = disallowed
-        dirty = True
+        config_dirty = True
     if not isinstance(data.get("auto_start"), bool):
         data["auto_start"] = True
-        dirty = True
-    if dirty:
+        config_dirty = True
+    if config_dirty:
         try:
             _write_config(data)
         except OSError:
@@ -185,6 +208,14 @@ def _write_config(data: dict) -> None:
 
 
 CONFIG: Optional[dict] = load_config(required=False)
+
+# Windows registry can map .js/.css to text/plain, which browsers block under
+# X-Content-Type-Options: nosniff.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
+
 app = Flask(
     __name__,
     template_folder=str(BUNDLE_DIR / "templates"),
@@ -194,7 +225,7 @@ app.secret_key = CONFIG["secret_key"] if CONFIG else secrets.token_urlsafe(48)
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    MAX_CONTENT_LENGTH=2 * 1024 * 1024 * 1024,  # 2 GB per request; adjust if needed
+    MAX_CONTENT_LENGTH=MAX_UPLOAD_BYTES,
 )
 
 
@@ -234,6 +265,7 @@ def save_credentials(
             "username": username,
             "password_hash": generate_password_hash(password),
             "secret_key": secret_key,
+            "admin_session_token": secrets.token_urlsafe(24),
         })
         # Ensure no normal user collides with the admin username.
         if isinstance(updated.get("users"), list):
@@ -318,9 +350,9 @@ def list_normal_users() -> list[dict]:
         if not CONFIG or not isinstance(CONFIG.get("users"), list):
             return []
         return [
-            {"username": u["username"], "role": "admin" if u.get("role") == "admin" else "user"}
+            {"username": u["username"], "role": "user"}
             for u in CONFIG["users"]
-            if isinstance(u, dict) and u.get("username")
+            if isinstance(u, dict) and u.get("username") and u.get("role") != "admin"
         ]
 
 
@@ -353,22 +385,34 @@ def add_or_update_user(username: str, password: str, role: str = "user") -> list
             if normalized_role != "admin":
                 raise ValueError("The primary admin account cannot be downgraded to normal user.")
             CONFIG["password_hash"] = generate_password_hash(password)
+            CONFIG["admin_session_token"] = secrets.token_urlsafe(24)
             _write_config(CONFIG)
             return list_all_users()
         users = list(CONFIG.get("users") or [])
         pw_hash = generate_password_hash(password)
+        sess_token = secrets.token_urlsafe(24)
         replaced = False
         new_users = []
         for entry in users:
             if not isinstance(entry, dict) or not entry.get("username"):
                 continue
             if entry["username"].casefold() == username.casefold():
-                new_users.append({"username": username, "password_hash": pw_hash, "role": normalized_role})
+                new_users.append({
+                    "username": username,
+                    "password_hash": pw_hash,
+                    "role": normalized_role,
+                    "session_token": sess_token,
+                })
                 replaced = True
             else:
                 new_users.append(entry)
         if not replaced:
-            new_users.append({"username": username, "password_hash": pw_hash, "role": normalized_role})
+            new_users.append({
+                "username": username,
+                "password_hash": pw_hash,
+                "role": normalized_role,
+                "session_token": sess_token,
+            })
         CONFIG["users"] = new_users
         _write_config(CONFIG)
         return list_all_users()
@@ -397,12 +441,12 @@ def remove_normal_user(username: str) -> list[dict]:
         return list_normal_users()
 
 
-def authenticate_user(username: str, password: str) -> Optional[tuple[str, str]]:
+def authenticate_user(username: str, password: str) -> Optional[tuple[str, str, str]]:
     cfg = get_config()
     if not cfg:
         return None
     if secrets.compare_digest(username, cfg["username"]) and check_password_hash(cfg["password_hash"], password):
-        return cfg["username"], "admin"
+        return cfg["username"], "admin", str(cfg.get("admin_session_token", ""))
     for entry in cfg.get("users") or []:
         if not isinstance(entry, dict):
             continue
@@ -410,8 +454,33 @@ def authenticate_user(username: str, password: str) -> Optional[tuple[str, str]]
         pw_hash = str(entry.get("password_hash", ""))
         if uname and pw_hash and secrets.compare_digest(username, uname) and check_password_hash(pw_hash, password):
             role = "admin" if entry.get("role") == "admin" else "user"
-            return uname, role
+            return uname, role, str(entry.get("session_token", ""))
     return None
+
+
+def _is_session_valid() -> bool:
+    if not session.get("authenticated"):
+        return False
+    cfg = get_config()
+    if not cfg:
+        return False
+    uname = str(session.get("username") or "")
+    s_token = str(session.get("session_token") or "")
+    s_role = "admin" if session.get("role") == "admin" else "user"
+    if not uname or not s_token:
+        return False
+    if secrets.compare_digest(uname, cfg["username"]):
+        expected = str(cfg.get("admin_session_token") or "")
+        return s_role == "admin" and bool(expected) and secrets.compare_digest(s_token, expected)
+    for entry in cfg.get("users") or []:
+        if not isinstance(entry, dict):
+            continue
+        entry_name = str(entry.get("username") or "")
+        if entry_name and secrets.compare_digest(uname, entry_name):
+            entry_role = "admin" if entry.get("role") == "admin" else "user"
+            expected = str(entry.get("session_token") or "")
+            return entry_role == s_role and bool(expected) and secrets.compare_digest(s_token, expected)
+    return False
 
 
 def current_role() -> str:
@@ -505,16 +574,44 @@ def set_allowed_drives(letters: list[str], *, persist: bool = True) -> dict[str,
                 _write_config(CONFIG)
     return get_allowed_drives(force_refresh=True)
 
+def _is_rfc1918_ipv4(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in _RFC1918_NETS)
+
+
 def get_client_ip() -> str:
+    route_ip: Optional[str] = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.connect(("192.0.2.1", 80))
-            return s.getsockname()[0]
+            route_ip = s.getsockname()[0]
         finally:
             s.close()
     except OSError:
-        return "127.0.0.1"
+        route_ip = None
+
+    if route_ip and _is_rfc1918_ipv4(route_ip):
+        return route_ip
+
+    # Fall back to local host RFC 1918 addresses when a VPN or virtual adapter owns the default route.
+    candidates: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if _is_rfc1918_ipv4(addr) and addr not in candidates:
+                candidates.append(addr)
+    except OSError:
+        pass
+
+    for net in _RFC1918_NETS:
+        for addr in candidates:
+            if ipaddress.IPv4Address(addr) in net:
+                return addr
+    return route_ip or "127.0.0.1"
 
 def csrf_token() -> str:
     token = session.get("_csrf")
@@ -528,8 +625,10 @@ app.jinja_env.globals["csrf_token"] = csrf_token
 def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not session.get("authenticated"):
-            if request.path.startswith("/api/"):
+        if not _is_session_valid():
+            session.clear()
+            wants_html = "text/html" in (request.headers.get("Accept") or "")
+            if request.path.startswith("/api/") and not wants_html:
                 return jsonify(error="Authentication required"), 401
             return redirect(url_for("login", next=request.path))
         return fn(*args, **kwargs)
@@ -698,12 +797,13 @@ def login():
         password = request.form.get("password", "")
         matched = authenticate_user(username, password)
         if matched is not None:
-            auth_user, auth_role = matched
+            auth_user, auth_role, auth_token = matched
             _clear_login_failures(addr)
             session.clear()
             session["authenticated"] = True
             session["username"] = auth_user
             session["role"] = auth_role
+            session["session_token"] = auth_token
             session["_csrf"] = secrets.token_urlsafe(32)
             return redirect(url_for("index"))
         locked_for = _record_login_failure(addr)
@@ -851,19 +951,22 @@ def _prune_thumb_cache() -> None:
 def _render_thumbnail_jpeg(path: Path) -> bytes:
     from PIL import Image, ImageOps
 
-    with Image.open(path) as src:
-        image = ImageOps.exif_transpose(src)
-        image.thumbnail((360, 260), Image.Resampling.LANCZOS)
-        if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
-            rgba = image.convert("RGBA")
-            background = Image.new("RGBA", rgba.size, (11, 20, 35, 255))
-            background.alpha_composite(rgba)
-            image = background.convert("RGB")
-        elif image.mode != "RGB":
-            image = image.convert("RGB")
-        buffer = io.BytesIO()
-        image.save(buffer, format="JPEG", quality=82, optimize=True)
-        return buffer.getvalue()
+    try:
+        with Image.open(path) as src:
+            image = ImageOps.exif_transpose(src)
+            image.thumbnail((360, 260), Image.Resampling.LANCZOS)
+            if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+                rgba = image.convert("RGBA")
+                background = Image.new("RGBA", rgba.size, (11, 20, 35, 255))
+                background.alpha_composite(rgba)
+                image = background.convert("RGB")
+            elif image.mode != "RGB":
+                image = image.convert("RGB")
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=82, optimize=True)
+            return buffer.getvalue()
+    except Image.DecompressionBombError as exc:
+        raise ValueError("Image exceeds maximum allowed dimensions.") from exc
 
 
 @app.get("/api/thumbnail")
@@ -1021,6 +1124,40 @@ def _add_folder_to_zip(archive: zipfile.ZipFile, folder_path: Path, archive_pref
                 continue
 
 
+def _cleanup_orphaned_temp_zips(max_age_seconds: float = 0.0) -> None:
+    temp_dir = Path(tempfile.gettempdir())
+    now = time.time()
+    try:
+        with os.scandir(temp_dir) as it:
+            for entry in it:
+                if (
+                    entry.name.startswith(TEMP_ZIP_PREFIX)
+                    and entry.name.endswith(".zip")
+                    and entry.is_file(follow_symlinks=False)
+                ):
+                    try:
+                        if max_age_seconds <= 0.0 or (now - entry.stat(follow_symlinks=False).st_mtime) >= max_age_seconds:
+                            os.unlink(entry.path)
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+
+
+def _create_temp_zip_path() -> Path:
+    temp_dir = Path(tempfile.gettempdir())
+    try:
+        free_bytes = shutil.disk_usage(temp_dir).free
+        if free_bytes < TEMP_ZIP_MIN_FREE_BYTES:
+            raise OSError("Insufficient free space in system temporary folder to build ZIP archive.")
+    except OSError:
+        raise
+    temp_file = tempfile.NamedTemporaryFile(prefix=TEMP_ZIP_PREFIX, suffix=".zip", dir=temp_dir, delete=False)
+    temp_path = Path(temp_file.name)
+    temp_file.close()
+    return temp_path
+
+
 def _send_temp_zip(temp_zip: Path, download_name: str):
     response = send_file(
         temp_zip,
@@ -1063,11 +1200,9 @@ def download():
         drive = parts[0].upper()
         root = get_allowed_drives()[drive]
         folder_name = path.name or "drive"
-        temp_file = tempfile.NamedTemporaryFile(prefix="lan_drive_download_", suffix=".zip", delete=False)
-        temp_zip = Path(temp_file.name)
-        temp_file.close()
+        temp_zip = _create_temp_zip_path()
 
-        with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
             _add_folder_to_zip(archive, path, folder_name, root)
 
         response = _send_temp_zip(temp_zip, f"{folder_name}.zip")
@@ -1112,12 +1247,10 @@ def download_batch():
             drive = parts[0].upper()
             resolved_targets.append((path.name or "item", path, allowed_drives[drive]))
 
-        temp_file = tempfile.NamedTemporaryFile(prefix="lan_drive_download_", suffix=".zip", delete=False)
-        temp_zip = Path(temp_file.name)
-        temp_file.close()
+        temp_zip = _create_temp_zip_path()
 
         used_names: set[str] = set()
-        with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as archive:
             for base_name, target_path, root in resolved_targets:
                 arc_name = base_name
                 counter = 2
@@ -1155,6 +1288,21 @@ def _write_forbidden_response():
     return None
 
 
+def _validate_entry_name(raw_name: str, *, label: str = "name") -> str:
+    name = raw_name.strip()
+    if not name or name in {".", ".."}:
+        raise ValueError(f"Enter a valid {label}.")
+    if any(ord(ch) < 32 for ch in name) or any(ch in _WINDOWS_INVALID_CHARS for ch in name):
+        raise ValueError(f"{label.capitalize()} contains characters not allowed on Windows.")
+    if os.name == "nt":
+        if name.endswith(" ") or name.endswith("."):
+            raise ValueError(f"{label.capitalize()} cannot end with a space or period on Windows.")
+        stem = name.split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"'{name}' is a reserved Windows device name.")
+    return name
+
+
 def _unique_upload_name(folder: Path, name: str) -> str:
     candidate = folder / name
     if not candidate.exists():
@@ -1184,8 +1332,7 @@ def upload():
         if not folder.is_dir():
             return jsonify(error="Upload destination is not a folder."), 400
         if subfolder:
-            if subfolder in {".", ".."} or "\x00" in subfolder or "/" in subfolder or "\\" in subfolder:
-                return jsonify(error="Enter a valid subfolder name."), 400
+            subfolder = _validate_entry_name(subfolder, label="subfolder name")
             virtual_folder = normalize_virtual(virtual_folder.rstrip("/") + "/" + subfolder)
             _, folder = resolve_virtual(virtual_folder, must_exist=False)
             folder.mkdir(exist_ok=True)
@@ -1194,9 +1341,10 @@ def upload():
             return jsonify(error="Choose at least one file."), 400
         saved = []
         for uploaded in files:
-            name = Path(uploaded.filename or "").name
-            if not name or name in {".", ".."} or "\x00" in name or "/" in name or "\\" in name:
+            raw_leaf = Path(uploaded.filename or "").name
+            if not raw_leaf:
                 continue
+            name = _validate_entry_name(raw_leaf, label="filename")
             destination = folder / name
             if destination.exists():
                 if auto_rename:
@@ -1224,9 +1372,7 @@ def mkdir():
         return denied
     try:
         _, folder = resolve_virtual(request.form.get("path", ""), must_exist=True)
-        name = request.form.get("name", "").strip()
-        if not name or name in {".", ".."} or "\x00" in name or "/" in name or "\\" in name:
-            return jsonify(error="Enter a valid folder name."), 400
+        name = _validate_entry_name(request.form.get("name", ""), label="folder name")
         (folder / name).mkdir()
         return jsonify(ok=True)
     except FileExistsError:
@@ -1247,9 +1393,7 @@ def rename():
         if len(parts) < 2:
             return jsonify(error="Renaming a drive root is not allowed."), 400
         _, source = resolve_virtual(virtual, must_exist=True)
-        new_name = request.form.get("name", "").strip()
-        if not new_name or new_name in {".", ".."} or "\x00" in new_name or "/" in new_name or "\\" in new_name:
-            return jsonify(error="Enter a valid new name."), 400
+        new_name = _validate_entry_name(request.form.get("name", ""), label="new name")
         if source.name == new_name:
             return jsonify(ok=True)
         destination = source.with_name(new_name)
@@ -1335,9 +1479,20 @@ def delete_batch():
 def too_large(_error):
     return jsonify(error="Upload exceeds the configured 2 GB request limit."), 413
 
-def run_cli(port: Optional[int] = None) -> None:
+def create_waitress_server(port: int):
     import waitress
 
+    _cleanup_orphaned_temp_zips()
+    return waitress.create_server(
+        app,
+        host="0.0.0.0",
+        port=port,
+        threads=8,
+        max_request_body_size=MAX_UPLOAD_BYTES,
+    )
+
+
+def run_cli(port: Optional[int] = None) -> None:
     reload_config(required=True)
     detected = discover_drives(force_refresh=True)
     if not detected:
@@ -1348,7 +1503,7 @@ def run_cli(port: Optional[int] = None) -> None:
     print(f"Permitted drives: {', '.join(permitted) if permitted else 'None'}")
     print(f"Read-only mode: {'ON' if is_read_only() else 'OFF'}")
     print("Use only on a trusted private LAN. Do not expose this server to the internet.")
-    server = waitress.create_server(app, host="0.0.0.0", port=listen_port, threads=8)
+    server = create_waitress_server(listen_port)
     server.run()
 
 
