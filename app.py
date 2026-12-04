@@ -179,6 +179,14 @@ def _write_config(data: dict) -> None:
 
 
 CONFIG: Optional[dict] = load_config(required=False)
+
+# Windows registry can map .js/.css to text/plain, which browsers block under
+# X-Content-Type-Options: nosniff.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
+
 app = Flask(
     __name__,
     template_folder=str(BUNDLE_DIR / "templates"),
