@@ -40,6 +40,14 @@ function setMessage(text, error = false) {
   $("#message").className = "message" + (error ? " error" : "");
 }
 
+function handleAuthExpired(status) {
+  if (status === 401) {
+    location.href = "/login";
+    return true;
+  }
+  return false;
+}
+
 function apiUrl(path, params = {}) {
   const u = new URL(path, location.origin);
   Object.entries(params).forEach(([k, v]) => u.searchParams.set(k, v));
@@ -80,6 +88,7 @@ async function loadFolder(path, { updateHash = true } = {}) {
   setMessage("Loading…");
   try {
     const response = await fetch(apiUrl("/api/list", { path }));
+    if (handleAuthExpired(response.status)) return;
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Unable to load folder.");
     currentPath = data.path;
@@ -315,6 +324,7 @@ async function renderPreviewAtIndex() {
     txt.classList.remove("hidden");
     try {
       const res = await fetch(apiUrl("/api/preview_text", { path: item.path }));
+      if (handleAuthExpired(res.status)) return;
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Unable to preview text.");
       if (currentPreviewItem?.path !== item.path) return;
@@ -367,6 +377,9 @@ async function postForm(url, values) {
   body.append("_csrf", window.APP_CONFIG.csrf);
   Object.entries(values).forEach(([k, v]) => body.append(k, v));
   const res = await fetch(url, { method: "POST", body });
+  if (handleAuthExpired(res.status)) {
+    throw new Error("Session expired. Redirecting to sign in…");
+  }
   const data = await res.json().catch(() => ({ error: "Unexpected server response." }));
   if (!res.ok) throw new Error(data.error || "Request failed.");
   return data;
@@ -407,36 +420,32 @@ $("#clearSelBtn").addEventListener("click", () => {
   selectedPaths.clear();
   renderItems();
 });
-$("#batchDownloadBtn").addEventListener("click", async () => {
+$("#batchDownloadBtn").addEventListener("click", () => {
   const paths = [...selectedPaths];
   if (!paths.length) return;
-  setMessage(`Preparing ZIP for ${paths.length} selected item(s)…`);
-  try {
-    const res = await fetch("/api/download_batch", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-CSRF-Token": window.APP_CONFIG.csrf,
-      },
-      body: JSON.stringify({ paths }),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({ error: "Batch download failed." }));
-      throw new Error(data.error || "Batch download failed.");
-    }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "selected_items.zip";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    setMessage("Batch ZIP download started.");
-  } catch (e) {
-    setMessage(e.message, true);
-  }
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/api/download_batch";
+  form.style.display = "none";
+
+  const csrfInput = document.createElement("input");
+  csrfInput.type = "hidden";
+  csrfInput.name = "_csrf";
+  csrfInput.value = window.APP_CONFIG.csrf;
+  form.appendChild(csrfInput);
+
+  paths.forEach((p) => {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "paths";
+    input.value = p;
+    form.appendChild(input);
+  });
+
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
+  setMessage(`Started ZIP download for ${paths.length} selected item(s).`);
 });
 
 $("#batchDeleteBtn").addEventListener("click", async () => {
@@ -452,6 +461,7 @@ $("#batchDeleteBtn").addEventListener("click", async () => {
       },
       body: JSON.stringify({ paths }),
     });
+    if (handleAuthExpired(res.status)) return;
     const data = await res.json().catch(() => ({ error: "Delete failed." }));
     if (!res.ok) throw new Error(data.error || "Delete failed.");
     const msg = `Deleted ${data.deleted.length} item(s).` + (data.errors?.length ? ` (${data.errors.length} failed)` : "");
@@ -509,6 +519,7 @@ function uploadFiles(fileList, { subfolder = "", autoRename = false, customNames
   xhr.onload = async () => {
     activeUploadXhr = null;
     progressBox.classList.add("hidden");
+    if (handleAuthExpired(xhr.status)) return;
     let data = {};
     try { data = JSON.parse(xhr.responseText); } catch {}
     if (xhr.status >= 200 && xhr.status < 300) {
@@ -517,7 +528,8 @@ function uploadFiles(fileList, { subfolder = "", autoRename = false, customNames
       const nextFolder = data.path || currentPath;
       await loadFolder(nextFolder, { updateHash: nextFolder !== currentPath });
     } else {
-      setMessage(data.error || "Upload failed.", true);
+      const fallbackMsg = xhr.status === 413 ? "Upload exceeds the 2 GB request limit." : "Upload failed.";
+      setMessage(data.error || fallbackMsg, true);
     }
     $("#fileInput").value = "";
   };

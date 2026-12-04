@@ -12,7 +12,6 @@ import webbrowser
 from PIL import Image, ImageTk
 import pystray
 import qrcode
-import waitress
 
 import app as app_mod
 
@@ -305,6 +304,10 @@ class LanDriveExplorerGUI:
             self.log_box.configure(state="normal")
             for line in flushed:
                 self.log_box.insert("end", line + "\n")
+            line_count = int(self.log_box.index("end-1c").split(".")[0])
+            max_lines = 1000
+            if line_count > max_lines:
+                self.log_box.delete("1.0", f"{line_count - max_lines + 1}.0")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
         self.root.after(150, self._drain_logs)
@@ -317,8 +320,13 @@ class LanDriveExplorerGUI:
     def _refresh_account_label(self) -> None:
         cfg = app_mod.get_config()
         if cfg:
-            normal = app_mod.list_normal_users()
-            self.user_var.set(f"Admin: {cfg['username']}  |  Normal users (download-only): {len(normal)}")
+            all_users = app_mod.list_all_users()
+            extra_admins = sum(1 for u in all_users if not u["primary"] and u["role"] == "admin")
+            normal_count = sum(1 for u in all_users if u["role"] != "admin")
+            extra_admin_txt = f" (+{extra_admins} admin)" if extra_admins else ""
+            self.user_var.set(
+                f"Admin: {cfg['username']}{extra_admin_txt}  |  Normal users (download-only): {normal_count}"
+            )
         else:
             self.user_var.set("Admin: Not configured yet (click 'Admin Login')")
 
@@ -725,7 +733,7 @@ class LanDriveExplorerGUI:
         app_mod.set_auto_start(bool(self.autostart_var.get()), persist=True)
 
         try:
-            server = waitress.create_server(app_mod.app, host="0.0.0.0", port=port, threads=8)
+            server = app_mod.create_waitress_server(port)
         except OSError as exc:
             messagebox.showerror(
                 "Could Not Start Server",
@@ -808,6 +816,7 @@ class LanDriveExplorerGUI:
                 srv.close()
             except OSError:
                 pass
+        app_mod._cleanup_orphaned_temp_zips()
         self.root.destroy()
 
 
